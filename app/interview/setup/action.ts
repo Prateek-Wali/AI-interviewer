@@ -73,7 +73,13 @@ export async function uploadResume(formData: FormData) {
 
   // 6. Generate Question Bank from Resume
   console.log("📋 Generating question bank from resume...");
-  const questions = await generateQuestionBank(user.id, extractedText);
+  let questions;
+  try {
+    questions = await generateQuestionBank(user.id, extractedText);
+  } catch (err) {
+    console.error("❌ Question generation failed:", err);
+    return { error: "Your resume was read, but the AI service couldn't generate questions. Please try again in a minute." };
+  }
   await saveQuestionBank(user.id, questions);
   console.log(`✅ Question bank ready! ${questions.length} questions saved.`);
 

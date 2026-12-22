@@ -1,7 +1,72 @@
 import { db } from "@/lib/prisma";
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_REST_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`;
+
+// Google retires models for new API keys (gemini-2.5-flash started returning 404)
+// and returns 503 when one is overloaded, so each request alternates between two.
+const GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+const MAX_ATTEMPTS = 4;
+const TOTAL_TIMEOUT_MS = 50_000;
+// 404 = model retired, 429 = rate limited, 5xx = overloaded. Anything else
+// (bad key, bad request) fails the same way on every model, so don't retry it.
+const RETRYABLE_STATUSES = [404, 429, 500, 502, 503, 504];
+
+/** Send a prompt to Gemini and return the response text. */
+async function callGemini(
+    prompt: string,
+    generationConfig: Record<string, unknown>
+): Promise<string> {
+    const deadline = Date.now() + TOTAL_TIMEOUT_MS;
+    let lastError = new Error("Gemini API failed");
+
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        // Both models just failed: give them a moment before the second round
+        if (attempt === GEMINI_MODELS.length) {
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+
+        const model = GEMINI_MODELS[attempt % GEMINI_MODELS.length];
+        let response: Response;
+        let body: string;
+        try {
+            response = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "x-goog-api-key": GEMINI_API_KEY!,
+                    },
+                    body: JSON.stringify({
+                        contents: [{ parts: [{ text: prompt }] }],
+                        generationConfig,
+                    }),
+                    signal: AbortSignal.timeout(Math.min(remaining, 15_000)),
+                }
+            );
+            body = await response.text();
+        } catch (err) {
+            console.warn(`⚠️ Gemini ${model} request failed:`, err);
+            lastError = err instanceof Error ? err : new Error(String(err));
+            continue;
+        }
+
+        if (!response.ok) {
+            console.error(`❌ Gemini ${model} error ${response.status}:`, body);
+            lastError = new Error(`Gemini API failed: ${response.status}`);
+            if (RETRYABLE_STATUSES.includes(response.status)) continue;
+            throw lastError;
+        }
+
+        const text = JSON.parse(body).candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!text) throw new Error("No content in Gemini response");
+        return text;
+    }
+
+    throw lastError;
+}
 
 /**
  * Sanitize a JSON string from Gemini that may contain trailing commas
@@ -45,32 +110,11 @@ export async function generateQuestionBank(
 
     const prompt = buildPrompt(resumeText);
 
-    const response = await fetch(GEMINI_REST_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: {
-                temperature: 0.7,
-                topP: 0.9,
-                responseMimeType: "application/json",
-            },
-        }),
+    const rawText = await callGemini(prompt, {
+        temperature: 0.7,
+        topP: 0.9,
+        responseMimeType: "application/json",
     });
-
-    if (!response.ok) {
-        const errorText = await response.text();
-        console.error("❌ Gemini REST API error:", errorText);
-        throw new Error(`Gemini API failed: ${response.status}`);
-    }
-
-    const data = await response.json();
-
-    // Extract the text content from Gemini's response
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!rawText) {
-        throw new Error("No content in Gemini response");
-    }
 
     // Parse the JSON array from the response (sanitize to handle trailing commas)
     const questions: GeneratedQuestion[] = JSON.parse(sanitizeJson(rawText));
@@ -190,30 +234,10 @@ export async function evaluateAnswer(
 
     const prompt = buildEvaluationPrompt(questionText, userAnswer, category, durationSeconds);
 
-    const response = await fetch(GEMINI_REST_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: {
-                temperature: 0.3,
-                responseMimeType: "application/json",
-            },
-        }),
+    const rawText = await callGemini(prompt, {
+        temperature: 0.3,
+        responseMimeType: "application/json",
     });
-
-    if (!response.ok) {
-        const errorText = await response.text();
-        console.error("❌ Evaluation API error:", errorText);
-        throw new Error(`Evaluation failed: ${response.status}`);
-    }
-
-    const data = await response.json();
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-
-    if (!rawText) {
-        throw new Error("No evaluation content in Gemini response");
-    }
 
     const evaluation: AnswerEvaluation = JSON.parse(sanitizeJson(rawText));
     console.log(`✅ Evaluation complete — Score: ${evaluation.overallScore}/100`);
@@ -332,30 +356,10 @@ Respond with ONLY a JSON object matching this schema:
   "summaryText": "string"
 }`;
 
-    const response = await fetch(GEMINI_REST_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: {
-                temperature: 0.4,
-                responseMimeType: "application/json",
-            },
-        }),
+    const rawText = await callGemini(prompt, {
+        temperature: 0.4,
+        responseMimeType: "application/json",
     });
-
-    if (!response.ok) {
-        const errorText = await response.text();
-        console.error("❌ Report generation error:", errorText);
-        throw new Error(`Report generation failed: ${response.status}`);
-    }
-
-    const data = await response.json();
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-
-    if (!rawText) {
-        throw new Error("No report content in Gemini response");
-    }
 
     const report: InterviewReport = JSON.parse(sanitizeJson(rawText));
     console.log(`✅ Report generated — Overall: ${report.overallScore}/100`);
@@ -417,24 +421,7 @@ User's speech: "${userResponse}"
 
 Respond with ONLY one word: "ANSWER", "META_REQUEST", or "SMALL_TALK".`;
 
-        const response = await fetch(GEMINI_REST_URL, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                contents: [{ parts: [{ text: prompt }] }],
-                generationConfig: {
-                    temperature: 0,
-                },
-            }),
-        });
-
-        if (!response.ok) {
-            console.warn("⚠️ Classification API error, defaulting to answer");
-            return "ANSWER";
-        }
-
-        const data = await response.json();
-        const result = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+        const result = (await callGemini(prompt, { temperature: 0 })).trim();
 
         if (result.includes("SMALL_TALK")) {
             console.log(`🏷️ Response classified as: SMALL_TALK (will delete question record)`);

@@ -64,7 +64,7 @@ export default function InterviewSession() {
       console.log("1. Requesting Camera...");
       const mediaStream = await navigator.mediaDevices.getUserMedia({
         video: { width: 1280, height: 720, facingMode: "user" },
-        audio: true
+        audio: false // mic is opened by the Gemini hook with echo-cancellation constraints
       });
 
       console.log("✅ Camera Access GRANTED");
