@@ -1,9 +1,18 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { matchBankQuestion } from '@/lib/question-matching';
+import { createTurnLatencyMeter } from '@/lib/latency-metrics';
+import { getLiveModelConfig } from '@/lib/live-model-config';
 
-// Use your working API key
-const GEMINI_API_KEY = process.env.NEXT_PUBLIC_GEMINI_API_KEY;
-const WS_URL = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${GEMINI_API_KEY}`;
+// The browser never sees the Gemini API key: each connection authenticates with
+// a single-use token from /api/interviews/[id]/live-token
+const WS_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
+
+async function fetchLiveToken(interviewId: string): Promise<string> {
+    const res = await fetch(`/api/interviews/${interviewId}/live-token`, { method: "POST" });
+    if (!res.ok) throw new Error(`Live token endpoint returned ${res.status}`);
+    const { token } = await res.json();
+    return token;
+}
 
 // Gemini Live kills the WS at ~10 min regardless of turn state, so recovery
 // must be re-entrant: a long interview can go through several reconnects
@@ -80,9 +89,15 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
     const systemInstructionRef = useRef<string>("");
     const resumeHandleRef = useRef<string | null>(null);   // Gemini native session resumption token
     const intentionalCloseRef = useRef<boolean>(false);    // Set only by disconnect()
+    const connectionAttemptRef = useRef<number>(0);        // Bumped per attempt; drops tokens that arrive after a disconnect/newer attempt
     const reconnectAttemptsRef = useRef<number>(0);
     const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const outputTranscriptRef = useRef<string>("");        // AI speech transcription for the current turn
+
+    // --- Latency measurement & barge-in ---
+    const latencyMeterRef = useRef(createTurnLatencyMeter());
+    const activeSourcesRef = useRef<AudioBufferSourceNode[]>([]); // scheduled AI audio, stoppable on barge-in
+    const wasInterruptedRef = useRef<boolean>(false);             // set on serverContent.interrupted, cleared at turnComplete
 
     // Keep callback fresh
     useEffect(() => {
@@ -96,6 +111,7 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
     const finishInterview = useCallback((reason: string) => {
         if (hasEndedInterviewRef.current) return;
         console.log(`🏁 Ending interview — reason: ${reason}`);
+        latencyMeterRef.current.logSummary();
         hasEndedInterviewRef.current = true;
         shouldEndInterviewRef.current = false;
         onInterviewEndRef.current?.();
@@ -214,8 +230,39 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
     // declarations). Everything they touch lives in refs, so the closures
     // from the first render stay valid across re-renders.
 
-    function openSocket(opts: OpenSocketOptions) {
-        const ws = new WebSocket(WS_URL);
+    // Mid-session text channel differs by model family: 2.5 accepts client_content
+    // turns throughout the session; 3.1 restricts client_content to initial history,
+    // so text must go through realtime_input (server VAD commits the turn).
+    function sendText(ws: WebSocket, text: string, endOfTurn: boolean) {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (getLiveModelConfig().midSessionTextChannel === "client_content") {
+            ws.send(JSON.stringify({
+                client_content: {
+                    turns: [{ role: "user", parts: [{ text }] }],
+                    turn_complete: endOfTurn
+                }
+            }));
+        } else {
+            ws.send(JSON.stringify({ realtime_input: { text } }));
+        }
+    }
+
+    async function openSocket(opts: OpenSocketOptions) {
+        const attempt = ++connectionAttemptRef.current;
+        let token: string;
+        try {
+            if (!interviewIdRef.current) throw new Error("No interview id");
+            token = await fetchLiveToken(interviewIdRef.current);
+        } catch (err) {
+            if (attempt !== connectionAttemptRef.current) return;
+            console.error("❌ Could not get a live token:", err);
+            attemptReconnect();
+            return;
+        }
+        // The user left, or a newer attempt started, while we were waiting
+        if (attempt !== connectionAttemptRef.current) return;
+
+        const ws = new WebSocket(`${WS_URL}?access_token=${encodeURIComponent(token)}`);
         wsRef.current = ws;
         let sawSetupComplete = false;
 
@@ -223,9 +270,14 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
             console.log(opts.resumeHandle ? '✅ WebSocket OPEN (resuming session)' : '✅ WebSocket OPEN');
             setIsConnected(true);
 
+            // Model + latency tuning live in lib/live-model-config.ts
+            // (model A/B via NEXT_PUBLIC_GEMINI_LIVE_MODEL, baseline mode via
+            // NEXT_PUBLIC_GEMINI_LIVE_TUNING=baseline)
+            const cfg = getLiveModelConfig();
+
             const setupMsg = {
                 setup: {
-                    model: "models/gemini-2.5-flash-native-audio-preview-12-2025",
+                    model: cfg.model,
                     system_instruction: { parts: [{ text: opts.systemInstruction }] },
                     tools: [{
                         function_declarations: [{
@@ -237,12 +289,20 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
                         response_modalities: ["AUDIO"],
                         speech_config: {
                             voice_config: { prebuilt_voice_config: { voice_name: "Puck" } }
-                        }
+                        },
+                        // Native audio runs dynamic thinking by default — the main
+                        // long-answer latency source. Capped unless in baseline mode.
+                        ...(cfg.thinkingConfig ? { thinking_config: cfg.thinkingConfig } : {})
                     },
+                    // Server VAD: silence_duration_ms is how long Gemini waits after
+                    // the user goes quiet before it starts answering
+                    ...(cfg.vadConfig ? { realtime_input_config: cfg.vadConfig } : {}),
                     // Capture the AI's spoken words so real question text reaches the DB
                     output_audio_transcription: {},
-                    // Lifts the 15-min audio session cap
-                    context_window_compression: { sliding_window: {} },
+                    // Lifts the 15-min audio session cap. Trigger pinned above what an
+                    // interview reaches so the synchronous compression pass (a visible
+                    // mid-conversation latency spike) never actually fires.
+                    context_window_compression: cfg.contextWindowCompression,
                     // Enables resumption tokens; passing a handle restores the prior session
                     session_resumption: opts.resumeHandle ? { handle: opts.resumeHandle } : {}
                 }
@@ -270,12 +330,7 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
                     setIsReconnecting(false);
 
                     if (opts.kickoffText) {
-                        ws.send(JSON.stringify({
-                            client_content: {
-                                turns: [{ role: "user", parts: [{ text: opts.kickoffText }] }],
-                                turn_complete: true
-                            }
-                        }));
+                        sendText(ws, opts.kickoffText, true);
                     }
                 }
 
@@ -296,10 +351,45 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
                     return;
                 }
 
+                // Barge-in: server VAD heard the user over the AI. Flush everything
+                // scheduled and hand the floor back to the user.
+                if (data.serverContent?.interrupted) {
+                    console.log("✋ User interrupted the AI — flushing scheduled audio");
+                    for (const s of activeSourcesRef.current) {
+                        try { s.stop(); } catch { /* already stopped */ }
+                    }
+                    activeSourcesRef.current = [];
+                    nextStartTimeRef.current = 0;
+                    isSpeakingRef.current = false;
+                    setIsSpeaking(false);
+                    outputTranscriptRef.current = ""; // partial AI turn — never save it as a question
+                    wasInterruptedRef.current = true;
+                    if (shouldEndInterviewRef.current) {
+                        // Shouldn't happen (mic is gated during wrap-up) but if the tool
+                        // call raced in mid-turn, end cleanly rather than strand the session
+                        finishInterview("wrap-up interrupted by user");
+                        return;
+                    }
+                    responseStartTimeRef.current = Date.now();
+                    // Recognition was stopped when AI audio began — restart it or the
+                    // words the user is saying right now are lost to the DB
+                    startSpeechRecognition();
+                    return;
+                }
+
                 // B. Handle Audio (Standard)
                 if (data.serverContent?.modelTurn?.parts?.[0]?.inlineData) {
-                    const audioBase64 = data.serverContent.modelTurn.parts[0].inlineData.data;
-                    scheduleAudioChunk(audioBase64);
+                    if (wasInterruptedRef.current) {
+                        // Straggler chunk from the interrupted turn — drop it
+                    } else {
+                        // First chunk of a new AI turn = the user-perceived response
+                        // moment; record it before scheduleAudioChunk flips isSpeaking
+                        if (!isSpeakingRef.current) {
+                            latencyMeterRef.current.markAiAudioStart();
+                        }
+                        const audioBase64 = data.serverContent.modelTurn.parts[0].inlineData.data;
+                        scheduleAudioChunk(audioBase64);
+                    }
                 }
 
                 // Accumulate the AI's speech transcription for this turn
@@ -345,6 +435,15 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
                         if (!isSpeakingRef.current) {
                             finishInterview("wrap-up turn complete and audio already finished");
                         }
+                        return;
+                    }
+
+                    // Turn was cut off by a barge-in: no transcript, and the user
+                    // already has the floor (recognition restarted in the interrupted
+                    // handler). Keep the current question pending — don't create a row.
+                    if (wasInterruptedRef.current) {
+                        wasInterruptedRef.current = false;
+                        console.log("🔁 Turn complete after barge-in — keeping current question pending");
                         return;
                     }
 
@@ -423,6 +522,8 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
             }
             userTranscriptRef.current = "";
             isSpeakingRef.current = false;
+            wasInterruptedRef.current = false; // never let a stale flag drop the resumed turn's audio
+            activeSourcesRef.current = [];
 
             attemptReconnect();
         };
@@ -498,6 +599,9 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
         reconnectAttemptsRef.current = 0;
         resumeHandleRef.current = null;
         outputTranscriptRef.current = "";
+        wasInterruptedRef.current = false;
+        activeSourcesRef.current = [];
+        latencyMeterRef.current = createTurnLatencyMeter();
         bankQuestionsRef.current = options?.bankQuestions ?? [];
         answeredBankIndicesRef.current = new Set<number>(options?.answeredBankIndices ?? []);
         answeredQuestionCountRef.current = answeredBankIndicesRef.current.size;
@@ -539,7 +643,12 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
         }
 
         try {
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            // Explicit echoCancellation: with barge-in the mic streams while the AI
+            // plays through the speakers — without it, playback feeds back into the
+            // mic and the AI interrupts itself
+            const stream = await navigator.mediaDevices.getUserMedia({
+                audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+            });
             micStreamRef.current = stream;
             inputSourceRef.current = audioContextRef.current.createMediaStreamSource(stream);
 
@@ -577,17 +686,24 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
 
     // Shared audio handling (used by both Worklet and fallback)
     const handleAudioData = (inputData: Float32Array) => {
-        // ✅ FIX 3: Throttle volume updates to ~3fps instead of every frame
+        // RMS on every chunk: feeds the latency meter's is-the-user-talking signal
+        let sum = 0;
+        for (let i = 0; i < inputData.length; i++) sum += inputData[i] * inputData[i];
+        const rms = Math.sqrt(sum / inputData.length);
+        latencyMeterRef.current.recordMicChunk(rms, isSpeakingRef.current, isMutedRef.current);
+
+        // Volume UI still throttled to ~3fps
         const now = Date.now();
         if (now - volumeThrottleRef.current > 300) {
-            let sum = 0;
-            for (let i = 0; i < inputData.length; i++) sum += inputData[i] * inputData[i];
-            setVolume(Math.sqrt(sum / inputData.length));
+            setVolume(rms);
             volumeThrottleRef.current = now;
         }
 
-        // ✅ FIX 4: Don't send audio while AI is speaking or user is muted
-        if (isSpeakingRef.current || isMutedRef.current) return;
+        // Mic gating: muted always blocks. While the AI speaks, audio KEEPS
+        // streaming so server VAD can detect a barge-in — except during the
+        // wrap-up goodbye, where an interruption would strand the session
+        // (end_interview is already acknowledged by then)
+        if (isMutedRef.current || (isSpeakingRef.current && shouldEndInterviewRef.current)) return;
 
         const downsampled = downsampleTo16k(inputData, audioContextRef.current?.sampleRate || 48000);
         const pcmData = floatTo16BitPCM(downsampled);
@@ -636,9 +752,11 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
 
         source.start(nextStartTimeRef.current);
         nextStartTimeRef.current += buffer.duration;
+        activeSourcesRef.current.push(source); // stoppable on barge-in
 
         setIsSpeaking(true);
         source.onended = () => {
+            activeSourcesRef.current = activeSourcesRef.current.filter(s => s !== source);
             if (audioContextRef.current && audioContextRef.current.currentTime >= nextStartTimeRef.current - 0.1) {
                 setIsSpeaking(false);
                 // ✅ FIX 4: Ungate mic when AI finishes speaking
@@ -665,6 +783,7 @@ export function useGeminiLive({ onInterviewEnd, expectedQuestionCount = 0 }: Use
 
     const disconnect = useCallback(() => {
         intentionalCloseRef.current = true;
+        connectionAttemptRef.current++; // cancel a token request still in flight
         shouldEndInterviewRef.current = false;
         if (reconnectTimerRef.current) {
             clearTimeout(reconnectTimerRef.current);
